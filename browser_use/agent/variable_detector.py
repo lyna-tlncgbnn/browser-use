@@ -127,6 +127,8 @@ def _detect_from_attributes(attributes: dict[str, str]) -> tuple[str, str | None
 	Check attributes in priority order:
 	1. type attribute (HTML5 input types - most specific)
 	2. id, name, placeholder, aria-label (semantic hints)
+	
+	Supports both English and Chinese keywords.
 	"""
 
 	# Check 'type' attribute first (HTML5 input types)
@@ -141,6 +143,9 @@ def _detect_from_attributes(attributes: dict[str, str]) -> tuple[str, str | None
 		return ('number', 'number')
 	elif input_type == 'url':
 		return ('url', 'url')
+	elif input_type == 'password':
+		# Password field detection
+		return ('password', 'password')
 
 	# Combine semantic attributes for keyword matching
 	semantic_attrs = [
@@ -152,59 +157,73 @@ def _detect_from_attributes(attributes: dict[str, str]) -> tuple[str, str | None
 
 	combined_text = ' '.join(semantic_attrs).lower()
 
+	# Username detection (English and Chinese)
+	if any(keyword in combined_text for keyword in ['username', 'user_name', 'user-name', 'login', '用户名', '账号', '账户']):
+		return ('username', None)
+	
+	# Password detection (English and Chinese)
+	if any(keyword in combined_text for keyword in ['password', 'passwd', 'pwd', '密码', '口令']):
+		return ('password', 'password')
+
 	# Address detection
-	if any(keyword in combined_text for keyword in ['address', 'street', 'addr']):
-		if 'billing' in combined_text:
+	if any(keyword in combined_text for keyword in ['address', 'street', 'addr', '地址']):
+		if 'billing' in combined_text or '账单' in combined_text:
 			return ('billing_address', None)
-		elif 'shipping' in combined_text:
+		elif 'shipping' in combined_text or '收货' in combined_text or '配送' in combined_text:
 			return ('shipping_address', None)
 		else:
 			return ('address', None)
 
 	# Comment/Note detection
-	if any(keyword in combined_text for keyword in ['comment', 'note', 'message', 'description']):
+	if any(keyword in combined_text for keyword in ['comment', 'note', 'message', 'description', '备注', '留言', '说明', '描述']):
 		return ('comment', None)
 
 	# Email detection
-	if 'email' in combined_text or 'e-mail' in combined_text:
+	if 'email' in combined_text or 'e-mail' in combined_text or '邮箱' in combined_text or '电子邮件' in combined_text:
 		return ('email', 'email')
 
 	# Phone detection
-	if any(keyword in combined_text for keyword in ['phone', 'tel', 'mobile', 'cell']):
+	if any(keyword in combined_text for keyword in ['phone', 'tel', 'mobile', 'cell', '电话', '手机', '联系方式']):
 		return ('phone', 'phone')
 
 	# Name detection (order matters - check specific before general)
-	if 'first' in combined_text and 'name' in combined_text:
+	if ('first' in combined_text or '名' in combined_text) and 'name' in combined_text:
 		return ('first_name', None)
-	elif 'last' in combined_text and 'name' in combined_text:
+	elif ('last' in combined_text or '姓' in combined_text) and 'name' in combined_text:
 		return ('last_name', None)
-	elif 'full' in combined_text and 'name' in combined_text:
+	elif ('full' in combined_text or '全名' in combined_text or '姓名' in combined_text) and ('name' in combined_text or '名' in combined_text):
 		return ('full_name', None)
-	elif 'name' in combined_text:
+	elif 'name' in combined_text or '姓名' in combined_text:
 		return ('name', None)
 
-	# Date detection
-	if any(keyword in combined_text for keyword in ['date', 'dob', 'birth']):
-		return ('date', 'date')
+	# Date detection (English and Chinese)
+	if any(keyword in combined_text for keyword in ['date', 'dob', 'birth', '日期', '时间', '开始日期', '结束日期', '起始', '截止']):
+		# Distinguish between start and end dates
+		if any(keyword in combined_text for keyword in ['start', 'begin', 'from', '开始', '起始']):
+			return ('start_date', 'datetime')
+		elif any(keyword in combined_text for keyword in ['end', 'finish', 'to', '结束', '截止']):
+			return ('end_date', 'datetime')
+		else:
+			return ('date', 'date')
 
 	# City detection
-	if 'city' in combined_text:
+	if 'city' in combined_text or '城市' in combined_text:
 		return ('city', None)
 
 	# State/Province detection
-	if 'state' in combined_text or 'province' in combined_text:
+	if 'state' in combined_text or 'province' in combined_text or '省' in combined_text or '州' in combined_text:
 		return ('state', None)
 
 	# Country detection
-	if 'country' in combined_text:
+	if 'country' in combined_text or '国家' in combined_text:
 		return ('country', None)
 
 	# Zip code detection
-	if any(keyword in combined_text for keyword in ['zip', 'postal', 'postcode']):
+	if any(keyword in combined_text for keyword in ['zip', 'postal', 'postcode', '邮编', '邮政编码']):
 		return ('zip_code', 'postal_code')
 
 	# Company detection
-	if 'company' in combined_text or 'organization' in combined_text:
+	if 'company' in combined_text or 'organization' in combined_text or '公司' in combined_text or '单位' in combined_text or '机构' in combined_text:
 		return ('company', None)
 
 	return None
@@ -217,7 +236,7 @@ def _detect_from_value_pattern(value: str) -> tuple[str, str | None] | None:
 	Patterns:
 	- Email: contains @ and . with valid format
 	- Phone: digits with separators, 10+ chars
-	- Date: YYYY-MM-DD format
+	- Date: YYYY-MM-DD format or YYYY-MM-DD HH:MM:SS format
 	- Name: Capitalized word(s), 2-30 chars, letters only
 	- Number: Pure digits, 1-9 chars
 	"""
@@ -235,7 +254,14 @@ def _detect_from_value_pattern(value: str) -> tuple[str, str | None] | None:
 		if len(digits_only) >= 10:
 			return ('phone', 'phone')
 
-	# Date detection (YYYY-MM-DD or similar)
+	# Date detection - support multiple formats
+	# Format 1: YYYY-MM-DD HH:MM:SS (datetime with seconds)
+	if re.match(r'^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$', value):
+		return ('date', 'datetime')
+	# Format 2: YYYY-MM-DD HH:MM (datetime without seconds)
+	if re.match(r'^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$', value):
+		return ('date', 'datetime')
+	# Format 3: YYYY-MM-DD (date only)
 	if re.match(r'^\d{4}-\d{2}-\d{2}$', value):
 		return ('date', 'date')
 

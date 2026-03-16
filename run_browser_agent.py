@@ -13,10 +13,12 @@ from browser_use import Agent, Browser, ChatOpenAI, Tools
 from browser_use.tools.element_ui_select_tools import register_element_ui_select_tools
 from browser_use.tools.element_ui_tools import register_element_ui_tools
 from browser_use.tools.excel_export_tools import register_excel_export_tools
-
+from browser_use.tools.batch_download_images_tools import register_batch_download_images_tools
 
 load_dotenv()
 
+# runner 作为独立子进程运行时，统一把标准输入输出流设成 UTF-8，
+# 避免中文任务描述和中文结果在 Windows 控制台环境下乱码。
 for stream_name in ("stdin", "stdout", "stderr"):
     stream = getattr(sys, stream_name, None)
     if stream and hasattr(stream, "reconfigure"):
@@ -45,10 +47,13 @@ def _normalize_headers(value: Any) -> dict[str, str] | None:
 
 
 def _build_tools() -> Tools:
+    # 这里的工具注册逻辑对齐 test_vllm.py。
+    # 也就是说，browser-use 真正执行任务时可用的站点交互能力在这一层确定。
     tools = Tools()
     register_element_ui_tools(tools)
     register_excel_export_tools(tools)
     register_element_ui_select_tools(tools)
+    register_batch_download_images_tools(tools)  
     return tools
 
 
@@ -56,9 +61,9 @@ def _build_browser(payload: dict[str, Any]) -> Browser:
     browser_kwargs: dict[str, Any] = {
         "headless": bool(payload.get("headless", False)),
     }
-    # `user_data_dir` and `cdp_url` are intentionally left unused in the current
-    # runner. They stay in the payload/config as reserved fields for a later
-    # profile-reuse / attach-to-existing-browser mode.
+    # 当前 runner 只消费 headless/downloads_path/allowed_domains。
+    # `user_data_dir` 和 `cdp_url` 先保留在 payload/config 中，后面再做
+    # profile 复用或接管已打开浏览器时再接进 Browser(...)。
 
     downloads_path = str(payload.get("downloads_path") or "").strip()
     if downloads_path:
@@ -75,6 +80,9 @@ def _build_browser(payload: dict[str, Any]) -> Browser:
 
 
 async def _run(payload: dict[str, Any]) -> dict[str, Any]:
+    # 这些字段都来自 nanobot 传进来的 payload。
+    # 其中 task/max_steps/use_vision 偏“单次任务参数”，
+    # model/api_key/api_base/extra_headers 偏“runner 默认配置”。
     task = str(payload.get("task") or "").strip()
     model = str(payload.get("model") or "").strip()
     api_key = str(payload.get("api_key") or "").strip()
@@ -110,6 +118,8 @@ async def _run(payload: dict[str, Any]) -> dict[str, Any]:
         errors = [str(item) for item in history.errors() if item]
         urls = [str(url) for url in history.urls() if url]
         screenshots = [str(path) for path in history.screenshot_paths() if path]
+        # stdout 返回给 nanobot 的是结构化 JSON；
+        # nanobot 再把这个 JSON 当作 tool result 返回给主模型。
         return {
             "success": bool(history.is_successful()),
             "final_result": history.final_result(),

@@ -68,9 +68,18 @@ async def batch_download_images_impl(
     """
     try:
         # 获取浏览器的实际下载目录
-        browser_downloads_path = Path('./downloads')  # 默认下载目录
-        if hasattr(browser_session, 'config') and hasattr(browser_session.config, 'downloads_path'):
-            browser_downloads_path = Path(browser_session.config.downloads_path)
+        # 正确的访问方式：browser_session.browser_profile.downloads_path
+        browser_downloads_path = Path('./downloads')  # 默认下载目录（备用）
+        
+        if hasattr(browser_session, 'browser_profile') and browser_session.browser_profile:
+            if browser_session.browser_profile.downloads_path:
+                browser_downloads_path = Path(browser_session.browser_profile.downloads_path)
+                logger.info(f"📂 从 browser_profile 获取下载目录: {browser_downloads_path.absolute()}")
+            else:
+                logger.warning(f"⚠️ browser_profile.downloads_path 为空，使用默认路径")
+        else:
+            logger.warning(f"⚠️ 无法访问 browser_profile，使用默认路径")
+        
         logger.info(f"📂 浏览器下载目录: {browser_downloads_path.absolute()}")
         
         # 在浏览器下载目录下创建子目录
@@ -249,22 +258,29 @@ async def batch_download_images_impl(
             from browser_use.agent.views import ActionResult
             return ActionResult(extracted_content="未找到可下载的图片项")
         
-        # 第二步：逐个下载
+        # 第二步：逐个下载（带重试机制）
         logger.info("📥 开始逐个下载...")
         downloaded_count = 0
         failed_count = 0
         
-        for idx, item in enumerate(all_download_info, 1):
+        async def download_single_item(item: dict, idx: int, total: int) -> bool:
+            """
+            下载单个项目的图片
+            
+            Args:
+                item: 包含序号和时间的字典
+                idx: 当前项目索引（从1开始）
+                total: 总项目数
+                
+            Returns:
+                bool: 下载是否成功
+            """
             序号 = item.get('序号', f'unknown_{idx}')
             时间 = item.get('时间', '')
             
-            logger.info(f"📥 [{idx}/{total_items}] 下载: 序号={序号}, 时间={时间}")
+            logger.info(f"📥 [{idx}/{total}] 下载: 序号={序号}, 时间={时间}")
             
-            # 回到第一页重新定位（因为可能在遍历过程中页面变化了）
-            # 这里简化处理：假设我们按顺序下载，不需要重新定位
-            # 实际应用中可能需要更复杂的定位逻辑
-            
-            # 点击下载按钮
+            # 点击下载按钮的 JavaScript 代码
             download_js = f"""() => {{
                 try {{
                     const tbody = document.querySelector('.el-table__body tbody');
@@ -302,10 +318,10 @@ async def batch_download_images_impl(
                 }}
             }}"""
             
-            # 记录下载前的文件列表（监控浏览器下载目录）
+            # 记录下载前的文件列表（用于检测新文件）
             before_files = set(browser_downloads_path.glob('*'))
             
-            # 点击下载
+            # 步骤1: 点击下载按钮
             download_result = await page.evaluate(download_js)
             
             if isinstance(download_result, str):
@@ -316,11 +332,9 @@ async def batch_download_images_impl(
             
             if not download_result or not download_result.get('success'):
                 error_msg = download_result.get('error', '未知错误') if isinstance(download_result, dict) else '执行失败'
-                logger.warning(f"⚠️ 下载失败: {error_msg}")
-                failed_count += 1
-                continue
+                raise Exception(f"点击下载按钮失败: {error_msg}")
             
-            # 等待下载完成（智能等待，检测 .crdownload 文件消失）
+            # 步骤2: 等待下载完成（智能等待，检测 .crdownload 文件消失）
             logger.info(f"⏳ 等待下载完成...")
             max_wait_time = 30  # 最多等待30秒
             check_interval = 0.5  # 每0.5秒检查一次
@@ -353,47 +367,69 @@ async def batch_download_images_impl(
                     logger.info(f"⏳ 下载中... ({elapsed_time:.0f}秒)")
             
             if not download_completed:
-                logger.warning(f"⚠️ 下载超时 (等待了 {max_wait_time} 秒)")
-                failed_count += 1
-                continue
+                raise Exception(f"下载超时 (等待了 {max_wait_time} 秒)")
             
-            if new_file:
-                # 重命名文件（在浏览器下载目录中）
-                # 清理时间字符串中的特殊字符
-                时间_clean = 时间.replace('/', '-').replace(':', '-').replace(' ', '_')
-                new_name = f"{序号}_{时间_clean}{new_file.suffix}"
-                new_path = output_path / new_name
+            if not new_file:
+                raise Exception("未检测到新文件")
+            
+            # 步骤3: 重命名文件（从浏览器下载目录移动到子目录）
+            时间_clean = 时间.replace('/', '-').replace(':', '-').replace(' ', '_')
+            new_name = f"{序号}_{时间_clean}{new_file.suffix}"
+            new_path = output_path / new_name
+            
+            import shutil
+            shutil.move(str(new_file), str(new_path))
+            logger.info(f"📝 重命名为: {new_name}")
+            
+            # 步骤4: 解压文件（如果需要）
+            if params.extract_zip and new_path.suffix.lower() == '.zip':
+                extract_dir = output_path / f"{序号}_{时间_clean}"
+                extract_dir.mkdir(exist_ok=True)
                 
+                with zipfile.ZipFile(new_path, 'r') as zip_ref:
+                    zip_ref.extractall(extract_dir)
+                logger.info(f"📦 解压完成: {extract_dir.name}")
+                
+                # 如果需要删除原压缩包
+                if params.delete_zip_after_extract:
+                    new_path.unlink()
+                    logger.info(f"🗑️ 已删除压缩包: {new_name}")
+            
+            return True
+        
+        # 遍历所有下载项，带重试机制
+        for idx, item in enumerate(all_download_info, 1):
+            retry_count = 0
+            success = False
+            last_error = None
+            
+            # 重试循环
+            while retry_count < params.max_retries and not success:
                 try:
-                    # 重命名文件（从浏览器下载目录移动到子目录）
-                    import shutil
-                    shutil.move(str(new_file), str(new_path))
-                    logger.info(f"📝 重命名为: {new_name}")
+                    # 如果是重试，先等待一段时间
+                    if retry_count > 0:
+                        retry_delay = 2 * retry_count  # 递增延迟：2秒、4秒、6秒
+                        logger.info(f"⏳ 等待 {retry_delay} 秒后重试...")
+                        await asyncio.sleep(retry_delay)
                     
-                    # 如果需要解压
-                    if params.extract_zip and new_path.suffix.lower() == '.zip':
-                        extract_dir = output_path / f"{序号}_{时间_clean}"
-                        extract_dir.mkdir(exist_ok=True)
-                        
-                        try:
-                            with zipfile.ZipFile(new_path, 'r') as zip_ref:
-                                zip_ref.extractall(extract_dir)
-                            logger.info(f"📦 解压完成: {extract_dir.name}")
-                            
-                            # 如果需要删除原压缩包
-                            if params.delete_zip_after_extract:
-                                new_path.unlink()
-                                logger.info(f"🗑️ 已删除压缩包: {new_name}")
-                        except Exception as e:
-                            logger.warning(f"⚠️ 解压失败: {str(e)}")
+                    # 尝试下载
+                    success = await download_single_item(item, idx, total_items)
                     
-                    downloaded_count += 1
+                    if success:
+                        downloaded_count += 1
+                        logger.info(f"✅ [{idx}/{total_items}] 下载成功")
+                    
                 except Exception as e:
-                    logger.warning(f"⚠️ 文件处理失败: {str(e)}")
-                    failed_count += 1
-            else:
-                logger.warning(f"⚠️ 未检测到新文件")
-                failed_count += 1
+                    retry_count += 1
+                    last_error = str(e)
+                    
+                    if retry_count < params.max_retries:
+                        logger.warning(f"⚠️ 下载失败: {last_error}")
+                        logger.info(f"🔄 准备重试 ({retry_count}/{params.max_retries})")
+                    else:
+                        logger.error(f"❌ 下载失败，已达最大重试次数 ({params.max_retries})")
+                        logger.error(f"❌ 最后错误: {last_error}")
+                        failed_count += 1
         
         # 完成
         logger.info(f"✅ 批量下载完成！")

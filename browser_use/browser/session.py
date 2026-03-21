@@ -1,6 +1,7 @@
 """Event-driven browser session with backwards compatibility."""
 
 import asyncio
+import json
 import logging
 import time
 from functools import cached_property
@@ -1709,9 +1710,35 @@ class BrowserSession(BaseModel):
 			# Use 30s as a safety net for direct connect() callers; the wait_for is the real deadline.
 			async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
 				headers = self.browser_profile.headers or {}
-				version_info = await client.get(url, headers=headers)
-				self.logger.debug(f'Raw version info: {str(version_info)}')
-				self.browser_profile.cdp_url = version_info.json()['webSocketDebuggerUrl']
+				last_error: str | None = None
+
+				for attempt in range(5):
+					version_info = await client.get(url, headers=headers)
+					self.logger.debug(f'Raw version info: {str(version_info)}')
+
+					if version_info.status_code != 200:
+						last_error = f'/json/version returned HTTP {version_info.status_code}'
+						await asyncio.sleep(0.2 * (attempt + 1))
+						continue
+
+					body = version_info.text
+					try:
+						payload = version_info.json()
+					except json.JSONDecodeError as exc:
+						snippet = body[:300].replace('\n', '\\n').replace('\r', '\\r')
+						last_error = f'/json/version returned invalid JSON: {exc}; body={snippet!r}'
+						await asyncio.sleep(0.2 * (attempt + 1))
+						continue
+
+					websocket_url = payload.get('webSocketDebuggerUrl')
+					if websocket_url:
+						self.browser_profile.cdp_url = websocket_url
+						break
+
+					last_error = 'Missing webSocketDebuggerUrl in /json/version response'
+					await asyncio.sleep(0.2 * (attempt + 1))
+				else:
+					raise RuntimeError(f'Failed to resolve CDP websocket URL from {url}: {last_error}')
 
 		assert self.cdp_url is not None, 'CDP URL is None.'
 

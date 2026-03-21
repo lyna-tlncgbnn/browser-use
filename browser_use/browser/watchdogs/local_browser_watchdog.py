@@ -1,6 +1,7 @@
 """Local browser watchdog for managing browser subprocess lifecycle."""
 
 import asyncio
+import json
 import os
 import shutil
 import tempfile
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
 
 class LocalBrowserWatchdog(BaseWatchdog):
 	"""Manages local browser subprocess lifecycle."""
+
+	_MANAGED_TEMP_DIR_PREFIXES: ClassVar[tuple[str, ...]] = (
+		'browseruse-tmp-',
+		'browser-use-user-data-dir-',
+	)
 
 	# Events this watchdog listens to
 	LISTENS_TO: ClassVar[list[type[BaseEvent[Any]]]] = [
@@ -168,7 +174,7 @@ class LocalBrowserWatchdog(BaseWatchdog):
 						pass
 
 				# Keep only the in-use directory for cleanup during browser kill
-				if currently_used_dir and 'browseruse-tmp-' in currently_used_dir:
+				if currently_used_dir and self._is_managed_temp_dir(currently_used_dir):
 					self._temp_dirs_to_cleanup = [Path(currently_used_dir)]
 				else:
 					self._temp_dirs_to_cleanup = []
@@ -370,25 +376,42 @@ class LocalBrowserWatchdog(BaseWatchdog):
 
 	@staticmethod
 	async def _wait_for_cdp_url(port: int, timeout: float = 30) -> str:
-		"""Wait for the browser to start and return the CDP URL."""
+		"""Wait for the browser to start and return the websocket CDP URL."""
 		import aiohttp
 
 		start_time = asyncio.get_event_loop().time()
+		last_error: str | None = None
 
 		while asyncio.get_event_loop().time() - start_time < timeout:
 			try:
 				async with aiohttp.ClientSession() as session:
 					async with session.get(f'http://127.0.0.1:{port}/json/version') as resp:
 						if resp.status == 200:
-							# Chrome is ready
-							return f'http://127.0.0.1:{port}/'
+							text = await resp.text()
+							try:
+								payload = json.loads(text)
+							except json.JSONDecodeError as exc:
+								last_error = f'invalid JSON from /json/version: {exc}'
+								await asyncio.sleep(0.1)
+								continue
+
+							websocket_url = payload.get('webSocketDebuggerUrl')
+							if websocket_url:
+								return websocket_url
+
+							last_error = 'missing webSocketDebuggerUrl in /json/version response'
+							await asyncio.sleep(0.1)
 						else:
 							# Chrome is starting up and returning 502/500 errors
+							last_error = f'/json/version returned status {resp.status}'
 							await asyncio.sleep(0.1)
-			except Exception:
+			except Exception as exc:
 				# Connection error - Chrome might not be ready yet
+				last_error = str(exc)
 				await asyncio.sleep(0.1)
 
+		if last_error:
+			raise TimeoutError(f'Browser did not start within {timeout} seconds: {last_error}')
 		raise TimeoutError(f'Browser did not start within {timeout} seconds')
 
 	@staticmethod
@@ -436,10 +459,15 @@ class LocalBrowserWatchdog(BaseWatchdog):
 		try:
 			temp_path = Path(temp_dir)
 			# Only remove if it's actually a temp directory we created
-			if 'browseruse-tmp-' in str(temp_path):
+			if self._is_managed_temp_dir(temp_path):
 				shutil.rmtree(temp_path, ignore_errors=True)
 		except Exception as e:
 			self.logger.debug(f'Failed to cleanup temp dir {temp_dir}: {e}')
+
+	@classmethod
+	def _is_managed_temp_dir(cls, temp_dir: Path | str) -> bool:
+		temp_path = str(temp_dir).lower()
+		return any(prefix in temp_path for prefix in cls._MANAGED_TEMP_DIR_PREFIXES)
 
 	@property
 	def browser_pid(self) -> int | None:
